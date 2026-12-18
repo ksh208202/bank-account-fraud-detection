@@ -1,0 +1,9 @@
+"","tpr","tpr_limit"
+"basic",37.46,52.18
+"basic+contact",45.1,58.87
+"basic+device",44.23,58.05
+"basic+freq",38.08,52.37
+"basic+contact+device",50.28,62.75
+"basic+contact+freq",45.76,59.37
+"basic+device+freq",44.27,57.51
+"full",50.45,62.11

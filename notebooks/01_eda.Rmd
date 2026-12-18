@@ -1,0 +1,794 @@
+---
+title: "D조 데이터마이닝 프로젝트 — EDA (BAF Base)"
+date: "2026-10-25"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: paged
+    code_folding: show
+---
+
+```{r knitr-setup, include = FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, dpi = 110)
+```
+
+셀 단위로 위에서부터 차례로 실행한다. 패키지는 `data.table`, `ggplot2` 두 개뿐 (R 4.2 이상 권장).
+
+**원칙** — 모형 설계(변수 선택·구간화·결측 처리)에 영향을 주는 탐색은 **개발 구간(0–5월)** 만 본다. 평가 구간(6–7월)은 분포가 얼마나 바뀌는지 확인할 때만 쓴다(13절).
+
+| 제안서 | 내용 | 절 |
+|---|---|---|
+| p.5 | 사기율 약 1%대 · 월별 사기율 · 50세 이상:미만 ≈ 20:80 · 결측 음수 코딩 · 변수 범위 | 2, 3, 9 |
+| p.6 | 정보 구성 (기본 / 추가) | 4 |
+| p.7 | 시간순 분할 (학습 0–4 / 검증 5 / 평가 6–7) | 2, 13 |
+| p.9 | 한도 단계별 사기 건수 비중 vs 사기 한도 합 비중 (0–5월, 사기 8,151건) | 8 |
+| p.10 | 건수 탐지율 vs 한도 가중 탐지율 예시 (67% vs 21%) | 10 |
+| p.11 | 한도 단계별 50세 이상 신청 비중 (전체 100만 건) · 고연령 사기율 · 평균 한도 | 9 |
+| p.12 | 결측 코드 변수별 처리표 | 3 |
+| 면담 질문 | 연락처·이메일 변수와 개인정보 | 12 |
+
+그림은 `eda_output/`, 표는 `eda_output/tables/`(엑셀용 BOM 포함 csv)에 함께 저장된다. 해석 메모의 숫자는 기본 설정(50세 기준, 검토 비율 5%) 실행 결과다.
+
+## 0. 설정
+
+```{r setup-1}
+suppressPackageStartupMessages({
+  library(data.table)
+  library(ggplot2)
+})
+
+# Base.csv "파일" 경로. 캐글 압축을 풀면 'Base.csv'라는 폴더 안에 Base.csv가 들어 있는 경우가 있으니
+# 폴더가 아니라 파일까지 지정한다. 예) "data/Base.csv"
+BASE_CSV    <- "data/Base.csv"
+OUT_DIR     <- "eda_output"
+AGE_CUT     <- 50      # 제안서 기준: 50세 이상 vs 50세 미만 (datasheet의 연령 공정성 기준과 동일)
+DEV_MONTHS  <- 0:5     # 개발 구간 = 학습 0–4 + 검증 5
+TEST_MONTHS <- 6:7     # 평가 구간
+REVIEW_RATE <- 0.05    # 10절 시연용 검토 비율 (주 분석 검토 비율은 팀 미결정 → 예시값)
+
+options(scipen = 10)   # 표가 1.2e+02 같은 지수 표기로 나오지 않게
+if (!file_test("-f", BASE_CSV) && interactive()) BASE_CSV <- file.choose()
+if (!file_test("-f", BASE_CSV)) stop("BASE_CSV에 Base.csv '파일' 경로를 넣어 주세요 (폴더 경로가 아니라).")
+dir.create(file.path(OUT_DIR, "tables"), recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r setup-2}
+# 한글 글꼴: Windows는 맑은 고딕을 같은 이름으로 등록해 두면 노트북·화면·png 저장 모두에서 보인다.
+kfont <- switch(Sys.info()[["sysname"]],
+  Windows = {
+    windowsFonts(`Malgun Gothic` = windowsFont("Malgun Gothic"))
+    "Malgun Gothic"
+  },
+  Darwin = "AppleGothic",
+  "Noto Sans CJK KR"
+)
+
+COL_N    <- "#232d64"   # 건수 (제안서 남색)
+COL_LIM  <- "#e0502a"   # 한도 (제안서 주황)
+COL_GRAY <- "#8c8c8c"
+
+theme_set(
+  theme_minimal(base_size = 12, base_family = kfont) +
+    theme(panel.grid.minor = element_blank(),
+          plot.title = element_text(face = "bold"),
+          plot.subtitle = element_text(colour = "#555555"),
+          legend.position = "top", legend.justification = "left")
+)
+update_geom_defaults("text",  list(family = kfont))
+update_geom_defaults("label", list(family = kfont))
+
+# 그림은 파일로 저장하고 셀 아래에도 보여 준다
+save_fig <- function(p, name, w = 10, h = 5) {
+  ggsave(file.path(OUT_DIR, paste0(name, ".png")), p, width = w, height = h, dpi = 150, bg = "white")
+  p
+}
+save_tab <- function(x, name) {
+  fwrite(x, file.path(OUT_DIR, "tables", paste0(name, ".csv")), bom = TRUE)
+  invisible(x)
+}
+pct <- function(x, digits = 2) round(100 * x, digits)
+```
+
+## 1. 데이터 구조
+
+```{r s1-1}
+d <- fread(BASE_CSV)
+cat(sprintf("행 %s × 열 %d\n", format(nrow(d), big.mark = ","), ncol(d)))
+cat("완전 중복 행:", nrow(d) - uniqueN(d), "\n")
+cat("NA 개수 합계:", sum(is.na(d)), " ← 결측은 NA가 아니라 음수 코드 (3절)\n")
+```
+
+```{r s1-2}
+str(d, give.attr = FALSE)
+```
+
+변수별 형태 요약: 고유값 수, 범위, 예시 값
+
+```{r s1-3}
+var_overview <- rbindlist(lapply(names(d), function(v) {
+  x <- d[[v]]
+  num <- is.numeric(x)
+  data.table(
+    variable = v,
+    type     = class(x)[1],
+    n_unique = uniqueN(x),
+    min      = if (num) min(x) else NA_real_,
+    max      = if (num) max(x) else NA_real_,
+    examples = paste(head(if (num) signif(unique(x), 4) else unique(x), 6), collapse = ", ")
+  )
+}))
+save_tab(var_overview, "01_variable_overview")
+var_overview
+```
+
+## 2. 타깃 · 시간 구조 (p.5, p.7)
+
+```{r s2-1}
+# 누수·상수 변수 제거: device_fraud_count는 정의상 "해당 기기의 사기 건수"(누수 변수)인데 Base에선 전 행 0
+const_vars <- var_overview[n_unique == 1, variable]
+cat("값이 하나뿐인 변수 → 제거:", paste(const_vars, collapse = ", "), "\n")
+d[, (const_vars) := NULL]
+
+cat(sprintf("전체 사기율 %.3f%%  (사기 %s건 / 전체 %s건)\n",
+            100 * mean(d$fraud_bool), format(sum(d$fraud_bool), big.mark = ","),
+            format(nrow(d), big.mark = ",")))
+```
+
+월별 사기율
+
+```{r s2-2}
+d[, split := factor(fcase(month <= 4, "학습(0–4)", month == 5, "검증(5)", default = "평가(6–7)"),
+                    levels = c("학습(0–4)", "검증(5)", "평가(6–7)"))]
+month_tab <- d[, .(n = .N, fraud = sum(fraud_bool), fraud_rate = pct(mean(fraud_bool), 3)), keyby = .(month, split)]
+save_tab(month_tab, "02_monthly_fraud_rate")
+month_tab
+```
+
+구간별 사기율
+
+```{r s2-3}
+split_tab <- d[, .(n = .N, n_share = pct(.N / nrow(d), 1), fraud = sum(fraud_bool),
+                   fraud_rate = pct(mean(fraud_bool), 3)), keyby = split]
+save_tab(split_tab, "02_split_fraud_rate")
+split_tab
+```
+
+```{r s2-4, fig.width = 10, fig.height = 5}
+bands <- data.table(xmin = c(-0.5, 4.5, 5.5), xmax = c(4.5, 5.5, 7.5),
+                    lab = c("학습 (0–4월)", "검증 (5월)", "평가 (6–7월)"),
+                    fill = c("#eaf0fa", "#fbf1dc", "#ececec"))
+p <- ggplot(month_tab, aes(month, fraud_rate)) +
+  geom_rect(data = bands, aes(xmin = xmin, xmax = xmax, ymin = -Inf, ymax = Inf),
+            inherit.aes = FALSE, fill = bands$fill) +
+  geom_text(data = bands, aes(x = (xmin + xmax) / 2, y = Inf, label = lab),
+            inherit.aes = FALSE, vjust = 1.5, size = 3.6, colour = "#555555") +
+  geom_hline(yintercept = 100 * mean(d$fraud_bool), linetype = "dashed", colour = COL_GRAY) +
+  geom_line(colour = COL_N, linewidth = 1) +
+  geom_point(colour = COL_N, size = 2.5) +
+  geom_text(aes(label = sprintf("%.2f", fraud_rate)), vjust = -1, size = 3.5) +
+  scale_x_continuous(breaks = 0:7, labels = paste0(0:7, "월")) +
+  scale_y_continuous(limits = c(0, max(month_tab$fraud_rate) * 1.35)) +
+  labs(title = "월별 사기율", subtitle = sprintf("점선 = 전체 사기율 %.2f%%", 100 * mean(d$fraud_bool)),
+       x = "신청 월 (month)", y = "사기율 (%)")
+save_fig(p, "fig02_monthly_fraud_rate")
+```
+
+개발 구간 / 평가 구간 나누기 (이후 모든 절에서 사용)
+
+```{r s2-5}
+dev  <- d[month %in% DEV_MONTHS]
+test <- d[month %in% TEST_MONTHS]
+cat(sprintf("개발 구간 %s행 (사기 %s건) / 평가 구간 %s행 (사기 %s건)\n",
+            format(nrow(dev), big.mark = ","), format(sum(dev$fraud_bool), big.mark = ","),
+            format(nrow(test), big.mark = ","), format(sum(test$fraud_bool), big.mark = ",")))
+```
+
+> **해석** — 전체 사기율 1.103%(심한 불균형). 월별로 0.875% → 1.475%로 후반에 오른다(개념 이동). 무작위 분할이 아니라 시간순 분할이 필요한 근거. 개발 구간 794,989행(사기 8,151건), 평가 구간 205,011행(사기 2,878건).
+
+## 3. 결측 코드 점검 · 변수별 처리표 (p.5, p.12)
+
+음수가 나오는 변수를 모두 찾아, `-1`만 있는지 다른 음수도 있는지 본다.
+
+```{r s3-1}
+num_vars <- names(d)[sapply(d, is.numeric)]
+neg_scan <- rbindlist(lapply(num_vars, function(v) {
+  x <- d[[v]]
+  if (!any(x < 0)) return(NULL)
+  data.table(variable = v, n_minus1 = sum(x == -1), n_other_neg = sum(x < 0 & x != -1),
+             neg_rate = pct(mean(x < 0)), min = min(x))
+}))
+neg_scan
+```
+
+datasheet 기준 결측 규칙을 적용해 결측률과 결측 여부별 사기율을 본다. `credit_risk_score`, `velocity_6h`의 음수는 결측이 아니다(실제 값·생성 잡음).
+
+```{r s3-2}
+miss_rule <- data.table(
+  variable = c("prev_address_months_count", "current_address_months_count", "bank_months_count",
+               "session_length_in_minutes", "device_distinct_emails_8w", "intended_balcon_amount"),
+  code     = c("-1", "-1", "-1", "-1", "-1", "음수 전체")
+)
+cat("음수가 있지만 결측이 아닌 변수:", paste(setdiff(neg_scan$variable, miss_rule$variable), collapse = ", "), "\n")
+
+is_miss <- function(dt, v) if (v == "intended_balcon_amount") dt[[v]] < 0 else dt[[v]] == -1
+
+miss_tab <- rbindlist(lapply(seq_len(nrow(miss_rule)), function(i) {
+  v <- miss_rule$variable[i]
+  m_dev <- is_miss(dev, v)
+  data.table(
+    variable           = v,
+    code               = miss_rule$code[i],
+    miss_rate_all      = pct(mean(is_miss(d, v))),
+    miss_rate_dev      = pct(mean(m_dev)),
+    miss_rate_test     = pct(mean(is_miss(test, v))),
+    fraud_rate_missing = pct(mean(dev$fraud_bool[m_dev]), 3),
+    fraud_rate_present = pct(mean(dev$fraud_bool[!m_dev]), 3),
+    plan_draft         = NA_character_
+  )
+}))
+miss_tab[, plan_draft := fcase(
+  miss_rate_dev > 50, "결측 지시변수 필수 + 값은 학습 구간 기준으로 대체(또는 구간화)",
+  miss_rate_dev > 1,  "결측 지시변수 + 학습 구간 중앙값 대체",
+  default             = "학습 구간 중앙값 대체 (지시변수는 신호 확인 후 결정)"
+)]
+save_tab(miss_tab, "03_missing_code_plan")
+miss_tab[]
+```
+
+```{r s3-3, fig.width = 10, fig.height = 5.5}
+miss_long <- melt(miss_tab, id.vars = c("variable", "miss_rate_dev"),
+                  measure.vars = c("fraud_rate_missing", "fraud_rate_present"),
+                  variable.name = "status", value.name = "fraud_rate")
+miss_long[, var_lab := sprintf("%s\n(결측 %.1f%%)", variable, miss_rate_dev)]
+p <- ggplot(miss_long, aes(fraud_rate, reorder(var_lab, miss_rate_dev), fill = status)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.75) +
+  geom_text(aes(label = sprintf("%.2f", fraud_rate)), position = position_dodge(width = 0.8),
+            hjust = -0.2, size = 3.3) +
+  scale_fill_manual(values = c(fraud_rate_missing = COL_LIM, fraud_rate_present = COL_N),
+                    labels = c("결측일 때 사기율", "값이 있을 때 사기율"), name = NULL) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.15))) +
+  labs(title = "결측 코드 변수: 결측 여부에 따른 사기율", subtitle = "개발 구간(0–5월)",
+       x = "사기율 (%)", y = NULL)
+save_fig(p, "fig03_missing_vs_fraud", h = 5.5)
+```
+
+이후 분포·상관 계산용으로, 개발 구간에서 결측 코드를 `NA`로 바꾼 사본을 만든다.
+
+```{r s3-4}
+dev_na <- copy(dev)
+for (v in miss_rule$variable) set(dev_na, which(is_miss(dev_na, v)), v, NA_real_)
+colSums(is.na(dev_na[, miss_rule$variable, with = FALSE]))
+```
+
+> **해석** — 결측 여부 자체가 사기와 관련 있다. 이전 주소 결측이면 사기율 1.32% vs 값이 있으면 0.28%, 최초 이체액 1.22% vs 0.47%, 기존 계좌 기간 1.53% vs 0.85% → 결측 지시변수가 정보가 된다. 반대로 현 주소는 결측일 때 0.30%로 낮다.
+> `credit_risk_score`에는 정확히 −1인 값이 488개 있지만 결측이 아니다 → "−1이면 일괄 결측" 처리는 오류. 대체값·표준화 기준은 학습 구간(0–4월)에서만 계산한다(p.7, p.12).
+
+## 4. 정보 구성 정의 (p.6)
+
+제안서 p.6 기준 **초안**. "구체적인 변수 묶음은 변수 정의와 EDA를 바탕으로 결정할 예정" → 팀 확정 필요.
+
+```{r s4-1}
+bundle <- rbind(
+  data.table(info = "기본", group = "신청자·신청",
+             variable = c("customer_age", "income", "credit_risk_score", "proposed_credit_limit",
+                          "employment_status", "housing_status", "prev_address_months_count",
+                          "current_address_months_count", "payment_type", "intended_balcon_amount",
+                          "bank_months_count", "has_other_cards", "days_since_request")),
+  data.table(info = "추가", group = "연락처·이메일",
+             variable = c("name_email_similarity", "email_is_free", "phone_home_valid", "phone_mobile_valid")),
+  data.table(info = "추가", group = "기기·세션",
+             variable = c("source", "device_os", "session_length_in_minutes", "keep_alive_session",
+                          "foreign_request")),
+  data.table(info = "추가", group = "신청 빈도",
+             variable = c("velocity_6h", "velocity_24h", "velocity_4w", "zip_count_4w",
+                          "bank_branch_count_8w", "date_of_birth_distinct_emails_4w",
+                          "device_distinct_emails_8w"))
+)
+feat_vars <- setdiff(names(d), c("fraud_bool", "month", "split"))
+stopifnot(setequal(bundle$variable, feat_vars))   # 모든 특징이 정확히 한 번씩 배정됐는지 확인
+cat("특징 수:", length(feat_vars), "(device_fraud_count 제거 후)\n")
+bundle[, .(n_vars = .N, variables = paste(variable, collapse = ", ")), by = .(info, group)]
+```
+
+## 5. 변수 분포 · 사기/정상 비교 (개발 구간)
+
+연속형: 사기 vs 정상의 평균·중앙값과 표준화 평균차 `std_diff` (결측 코드는 제외)
+
+```{r s5-1}
+cat_vars  <- names(d)[sapply(d, is.character)]
+bin_vars  <- feat_vars[sapply(feat_vars, function(v) is.numeric(d[[v]]) && uniqueN(d[[v]]) == 2)]
+cont_vars <- setdiff(feat_vars, c(cat_vars, bin_vars))
+
+cont_summary <- rbindlist(lapply(cont_vars, function(v) {
+  x <- dev_na[[v]]; y <- dev_na$fraud_bool
+  data.table(variable = v,
+             mean_normal = mean(x[y == 0], na.rm = TRUE), mean_fraud = mean(x[y == 1], na.rm = TRUE),
+             median_normal = median(x[y == 0], na.rm = TRUE), median_fraud = median(x[y == 1], na.rm = TRUE),
+             sd_all = sd(x, na.rm = TRUE))
+}))
+cont_summary[, std_diff := (mean_fraud - mean_normal) / sd_all]
+num_cols <- setdiff(names(cont_summary), "variable")
+cont_summary[, (num_cols) := lapply(.SD, signif, 4), .SDcols = num_cols]
+setorder(cont_summary, -std_diff)
+save_tab(cont_summary, "05_continuous_fraud_vs_normal")
+cont_summary[]
+```
+
+범주형·이진: 수준별 신청 비중과 사기율
+
+```{r s5-2}
+cat_rate <- rbindlist(lapply(c(cat_vars, bin_vars), function(v) {
+  dev[, .(n = .N, share = pct(.N / nrow(dev), 1), fraud_rate = pct(mean(fraud_bool), 3)),
+      by = .(level = as.character(get(v)))][, variable := v][order(-fraud_rate)]
+}))
+setcolorder(cat_rate, "variable")
+save_tab(cat_rate, "05_categorical_fraud_rate")
+cat_rate[]
+```
+
+```{r s5-3, fig.width = 13, fig.height = 8}
+p <- ggplot(cat_rate, aes(fraud_rate, reorder(level, fraud_rate))) +
+  geom_col(fill = COL_N, width = 0.7) +
+  geom_vline(xintercept = 100 * mean(dev$fraud_bool), linetype = "dashed", colour = COL_GRAY) +
+  geom_text(aes(label = sprintf("%.2f (%.1f%%)", fraud_rate, share)), hjust = -0.1, size = 2.8) +
+  facet_wrap(~ variable, scales = "free", ncol = 4) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.45))) +
+  labs(title = "범주형·이진 변수: 수준별 사기율",
+       subtitle = "개발 구간(0–5월) · 괄호 = 신청 비중 · 점선 = 전체 사기율",
+       x = "사기율 (%)", y = NULL)
+save_fig(p, "fig05_categorical_fraud_rate", w = 13, h = 8)
+```
+
+## 6. 비선형성: 구간별 사기율 (개발 구간)
+
+고유값이 15개 이하이면 값 그대로, 아니면 10분위로 나눈다. 결측 코드는 별도 막대("결측"). 신청 한도는 8절에서 단계로 따로 본다.
+
+```{r s6-1}
+bin_rate <- function(dt, v, n_bins = 10) {
+  x <- dt[[v]]; miss <- is.na(x)
+  if (uniqueN(x[!miss]) <= 15) {
+    lev <- as.character(sort(unique(x[!miss])))
+    lab <- as.character(x)
+  } else {
+    br  <- unique(quantile(x[!miss], seq(0, 1, length.out = n_bins + 1), names = FALSE))
+    idx <- cut(x, br, include.lowest = TRUE, labels = FALSE)
+    lev <- paste0("Q", seq_len(length(br) - 1))
+    lab <- lev[idx]
+  }
+  lab[miss] <- "결측"
+  out <- data.table(bin = lab, y = dt$fraud_bool)[, .(n = .N, fraud_rate = 100 * mean(y)), by = bin]
+  out[, bin := factor(bin, levels = c(lev, "결측"))]
+  out[order(bin)][, variable := v][]
+}
+dec_vars <- setdiff(cont_vars, "proposed_credit_limit")
+dec_tab  <- rbindlist(lapply(dec_vars, function(v) bin_rate(dev_na, v)))
+dec_tab[, missing_bin := bin == "결측"]
+save_tab(dec_tab, "06_binned_fraud_rate")
+cat("변수", length(dec_vars), "개, 구간", nrow(dec_tab), "개 계산 완료 → 아래 그림\n")
+```
+
+```{r s6-2, fig.width = 14, fig.height = 11}
+p <- ggplot(dec_tab, aes(bin, fraud_rate, fill = missing_bin)) +
+  geom_col(width = 0.75) +
+  geom_hline(yintercept = 100 * mean(dev$fraud_bool), linetype = "dashed", colour = COL_GRAY) +
+  facet_wrap(~ variable, scales = "free", ncol = 4) +
+  scale_fill_manual(values = c(`FALSE` = COL_N, `TRUE` = COL_LIM), labels = c("구간", "결측"), name = NULL) +
+  labs(title = "구간별 사기율",
+       subtitle = "개발 구간(0–5월) · Q1–Q10 = 10분위(동점 많으면 줄어듦) · 점선 = 전체 사기율",
+       x = NULL, y = "사기율 (%)") +
+  theme(axis.text.x = element_text(size = 6.5, angle = 90, vjust = 0.5, hjust = 1))
+save_fig(p, "fig06_binned_fraud_rate", w = 14, h = 11)
+```
+
+> **해석** — 직선이 아닌 모양이 많다. `customer_age`, `income`, `credit_risk_score`는 끝 구간에서 급등, `name_email_similarity`는 하위 3분위에서만 높고 나머지는 평탄, `current_address_months_count`는 중간이 가장 높고, `device_distinct_emails_8w`는 0과 2에서 높다. 로지스틱에 그대로 넣으면 손실이 생기므로 GAM·스플라인·구간화 또는 트리 계열이 필요한 근거.
+
+## 7. 단변량 AUC · 상관 (개발 구간)
+
+AUC = 변수 **하나만으로** 사기/정상을 얼마나 줄 세울 수 있는가 (0.5 = 무작위). 연속·이진은 원래 값(결측 코드 포함)으로, 범주형은 수준별 사기율로 줄 세운다. 범주형은 같은 자료의 사기율로 순서를 정하므로 약간 낙관적이지만 수준이 5–7개라 영향은 작다.
+`direction` '+' = 값이 클수록 사기 쪽, '−' = 값이 작을수록 사기 쪽.
+
+```{r s7-1}
+auc_rank <- function(score, y) {
+  r  <- frank(score)                                  # 동점은 평균 순위 → Mann-Whitney U와 동일
+  n1 <- as.numeric(sum(y == 1)); n0 <- length(y) - n1 # as.numeric: n1*n0가 정수 범위를 넘음
+  (sum(r[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * n0)
+}
+auc_tab <- rbindlist(lapply(feat_vars, function(v) {
+  x <- dev[[v]]
+  if (is.character(x)) x <- dev[, mean(fraud_bool), by = v][match(x, get(v)), V1]
+  a <- auc_rank(x, dev$fraud_bool)
+  data.table(variable = v, auc_raw = round(a, 4), auc = round(max(a, 1 - a), 4),
+             direction = if (a >= 0.5) "+" else "−")
+}))
+auc_tab <- merge(auc_tab, bundle, by = "variable")
+setorder(auc_tab, -auc)
+save_tab(auc_tab, "07_univariate_auc")
+auc_tab[]
+```
+
+정보 묶음별 요약
+
+```{r s7-2}
+auc_tab[, .(n_vars = .N, max_auc = max(auc), mean_auc = round(mean(auc), 4)), by = .(info, group)]
+```
+
+```{r s7-3, fig.width = 10, fig.height = 8.5}
+p <- ggplot(auc_tab, aes(auc, reorder(variable, auc), fill = group)) +
+  geom_col(width = 0.75) +
+  geom_vline(xintercept = 0.5, colour = COL_GRAY) +
+  geom_text(aes(label = sprintf("%.3f %s", auc, direction)), hjust = -0.1, size = 3) +
+  coord_cartesian(xlim = c(0.45, max(auc_tab$auc) + 0.05)) +
+  scale_fill_manual(values = c("신청자·신청" = COL_N, "연락처·이메일" = COL_LIM,
+                               "기기·세션" = "#d9a23b", "신청 빈도" = "#7f9fc9"),
+                    breaks = c("신청자·신청", "연락처·이메일", "기기·세션", "신청 빈도"), name = NULL) +
+  labs(title = "변수 하나만으로 본 사기 구분력 (단변량 AUC)",
+       subtitle = "개발 구간(0–5월) · 남색 = 기본 정보, 나머지 = 추가 정보 묶음",
+       x = "AUC (방향 무시, max(AUC, 1−AUC))", y = NULL)
+save_fig(p, "fig07_univariate_auc", w = 10, h = 8.5)
+```
+
+상관: 숫자형 특징 (결측은 NA로 제외, 쌍별 완전 관측). |r| 상위 15쌍
+
+```{r s7-4}
+cor_vars <- c(cont_vars, bin_vars)
+cm <- cor(as.matrix(dev_na[, ..cor_vars]), use = "pairwise.complete.obs")
+cor_long <- as.data.table(as.table(cm))
+setnames(cor_long, c("var1", "var2", "r"))
+top_pairs <- cor_long[as.character(var1) < as.character(var2)][order(-abs(r))][1:15]
+top_pairs[, r := round(r, 3)]
+save_tab(top_pairs, "07_top_correlations")
+top_pairs[]
+```
+
+```{r s7-5, fig.width = 10, fig.height = 9}
+ord <- rownames(cm)[hclust(as.dist(1 - abs(cm)))$order]
+cor_long[, `:=`(var1 = factor(var1, levels = ord), var2 = factor(var2, levels = ord))]
+p <- ggplot(cor_long, aes(var1, var2, fill = r)) +
+  geom_tile(colour = "white", linewidth = 0.2) +
+  geom_text(data = cor_long[abs(r) >= 0.3 & var1 != var2], aes(label = sprintf("%.2f", r)), size = 2.4) +
+  scale_fill_gradient2(low = COL_N, mid = "white", high = COL_LIM, limits = c(-1, 1), name = "r") +
+  labs(title = "숫자형 변수 상관 (개발 구간)", subtitle = "|r| ≥ 0.3만 숫자 표시 · 비슷한 변수끼리 모이게 정렬",
+       x = NULL, y = NULL) +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1, size = 7),
+        axis.text.y = element_text(size = 7), legend.position = "right")
+save_fig(p, "fig07_correlation_heatmap", w = 10, h = 9)
+```
+
+> **해석** — 단변량 AUC 상위는 `housing_status` 0.72, `device_os` 0.69(추가 정보), `credit_risk_score` 0.66, `customer_age` 0.66. 단, 단변량 AUC는 "혼자서"의 신호라 다른 변수와 겹치는 정보는 모형 비교(기본 vs 추가)로 확인해야 한다. 최대 상관은 `credit_risk_score`–`proposed_credit_limit` 0.61로 다중공선성은 약한 편이고, velocity 3개는 서로 묶여 있어 해석 시 주의.
+
+## 8. 신청 한도 (p.9)
+
+원래 값: 5단계(200·500·1,000·1,500·2,000) + 잡음 값(190·210·490·510·990·1,900·2,100)
+
+```{r s8-1}
+limit_raw <- d[, .(n = .N, fraud_rate = pct(mean(fraud_bool), 2)), keyby = proposed_credit_limit]
+save_tab(limit_raw, "08_limit_raw_values")
+limit_raw
+```
+
+가까운 단계로 묶기 (경계 350 / 750 / 1,250 / 1,750) — 원래 값이 어느 단계로 갔는지 확인
+
+```{r s8-2}
+LIMIT_LEVELS <- c("200", "500", "1,000", "1,500", "2,000")
+add_limit_step <- function(dt) dt[, limit_step := cut(proposed_credit_limit, c(-Inf, 350, 750, 1250, 1750, Inf),
+                                                     labels = LIMIT_LEVELS)]
+add_limit_step(d); add_limit_step(dev); add_limit_step(test)
+d[, .(n = .N), keyby = .(limit_step, proposed_credit_limit)]
+```
+
+단계별 신청 수 · 사기율 · 소득 · 50세 이상 비중 (전체 100만 건)
+
+```{r s8-3}
+limit_step_tab <- d[, .(n = .N, n_share = pct(.N / nrow(d), 1), fraud_rate = pct(mean(fraud_bool), 2),
+                        income_mean = round(mean(income), 2),
+                        age50_share = pct(mean(customer_age >= AGE_CUT), 1)), keyby = limit_step]
+save_tab(limit_step_tab, "08_limit_step_summary_all")
+limit_step_tab
+```
+
+**[제안서 p.9]** 한도 단계별 사기 건수 비중 vs 사기 한도 합 비중 (개발 구간 사기만)
+
+```{r s8-4}
+fr_dev <- dev[fraud_bool == 1]
+p9_tab <- fr_dev[, .(fraud_n = .N, fraud_limit_sum = sum(proposed_credit_limit)), keyby = limit_step]
+p9_tab[, `:=`(count_share = round(100 * fraud_n / sum(fraud_n), 1),
+              limit_share = round(100 * fraud_limit_sum / sum(fraud_limit_sum), 1))]
+save_tab(p9_tab, "08_p9_count_vs_limit_share")
+cat(sprintf("개발 구간(0–5월) 사기 %s건 기준\n", format(nrow(fr_dev), big.mark = ",")))
+p9_tab[]
+```
+
+```{r s8-5, fig.width = 10, fig.height = 5}
+p9_long <- melt(p9_tab, id.vars = "limit_step", measure.vars = c("count_share", "limit_share"),
+                variable.name = "crit", value.name = "share")
+p <- ggplot(p9_long, aes(limit_step, share, fill = crit)) +
+  geom_col(position = position_dodge(width = 0.75), width = 0.7) +
+  geom_text(aes(label = share, colour = crit), position = position_dodge(width = 0.75),
+            vjust = -0.5, size = 4, fontface = "bold", show.legend = FALSE) +
+  scale_fill_manual(values = c(count_share = COL_N, limit_share = COL_LIM),
+                    labels = c("사기 건수 비중(%)", "사기 한도 합 비중(%)"), name = NULL) +
+  scale_colour_manual(values = c(count_share = COL_N, limit_share = COL_LIM)) +
+  scale_y_continuous(limits = c(0, 62), expand = expansion(mult = c(0, 0.02))) +
+  labs(title = "신청 한도 단계별: 사기 건수 비중 vs 사기 한도 합 비중",
+       subtitle = sprintf("개발 구간(0–5월) 사기 %s건 기준", format(nrow(fr_dev), big.mark = ",")),
+       x = "신청 한도 단계", y = "전체 사기 중 비중 (%)") +
+  theme(legend.position = "bottom", legend.justification = "center", panel.grid.major.x = element_blank())
+save_fig(p, "fig08_p9_count_vs_limit_share")
+```
+
+단계별 사기율 (개발 구간)
+
+```{r s8-6}
+limit_rate_dev <- dev[, .(n = .N, fraud = sum(fraud_bool), fraud_rate = pct(mean(fraud_bool), 2)), keyby = limit_step]
+save_tab(limit_rate_dev, "08_limit_step_fraud_rate_dev")
+limit_rate_dev
+```
+
+> **해석** — 건수로는 한도 200 사기가 40.6%로 가장 많지만, 한도 합(= 잠재 손실 대리지표)으로는 9.6%뿐이고 1,500 단계가 56.0%를 차지한다. 같은 예측이라도 "몇 건"과 "얼마"로 평가하면 결과가 달라질 수 있다는 근거. 한도 2,000 단계 사기율은 12.5%로 다른 단계의 6배 이상.
+
+## 9. 연령 (p.5, p.11)
+
+나이는 이미 10세 단위로 반올림되어 있다.
+
+```{r s9-1}
+age_lab <- function(a) factor(ifelse(a >= AGE_CUT, "50세 이상", "50세 미만"), levels = c("50세 미만", "50세 이상"))
+d[,    age_grp := age_lab(customer_age)]
+dev[,  age_grp := age_lab(customer_age)]
+test[, age_grp := age_lab(customer_age)]
+fr_dev <- dev[fraud_bool == 1]
+
+age_dist <- d[, .(n = .N, share = pct(.N / nrow(d), 1), fraud_rate = pct(mean(fraud_bool), 2)), keyby = customer_age]
+save_tab(age_dist, "09_age_distribution")
+age_dist
+```
+
+**[제안서 p.5]** 50세 이상 : 미만 비율 (전체 100만 건)
+
+```{r s9-2}
+age_ratio <- d[, .(n = .N, share = pct(.N / nrow(d), 1)), keyby = age_grp]
+age_ratio
+```
+
+**[제안서 p.11 그래프]** 한도 단계별 50세 이상 신청 비중 — 제안서 그림은 전체 100만 건 기준(`_all`). 개발 구간 값(`_dev`)도 참고로 함께
+
+```{r s9-3}
+p11_tab <- merge(
+  d[,   .(n_all = .N, age50_share_all = pct(mean(customer_age >= AGE_CUT), 1)), keyby = limit_step],
+  dev[, .(n_dev = .N, age50_share_dev = pct(mean(customer_age >= AGE_CUT), 1)), keyby = limit_step],
+  by = "limit_step")
+save_tab(p11_tab, "09_p11_age50_share_by_limit")
+p11_tab
+```
+
+```{r s9-4, fig.width = 7, fig.height = 5}
+p <- ggplot(p11_tab, aes(limit_step, age50_share_all, fill = limit_step)) +
+  geom_col(width = 0.65) +
+  geom_text(aes(label = age50_share_all, colour = limit_step == "2,000"), vjust = -0.5, size = 4,
+            show.legend = FALSE) +
+  scale_fill_manual(values = c("#c6c6c6", "#a3a3a3", "#7d7d7d", "#5a5a5a", COL_N), guide = "none") +
+  scale_colour_manual(values = c(`FALSE` = COL_GRAY, `TRUE` = COL_N)) +
+  scale_y_continuous(limits = c(0, 40), expand = expansion(mult = c(0, 0.02))) +
+  labs(title = "한도 단계별 50세 이상 신청 비중", subtitle = "전체 신청 100만 건 기준",
+       x = "신청 한도 단계", y = "50세 이상 신청 비중 (%)") +
+  theme(panel.grid.major.x = element_blank())
+save_fig(p, "fig09_p11_age50_share_by_limit", w = 7, h = 5)
+```
+
+**[제안서 p.11 오른쪽 문장]** 개발 구간 연령 집단별 사기율 · 사기 1건당 평균 한도 · 사기 건수 비중 vs 한도 합 비중
+
+```{r s9-5}
+age_dev_tab <- merge(
+  dev[, .(apps = .N, apps_share = pct(.N / nrow(dev), 1), fraud = sum(fraud_bool),
+          fraud_rate = pct(mean(fraud_bool), 2)), keyby = age_grp],
+  fr_dev[, .(mean_limit_per_fraud = round(mean(proposed_credit_limit)),
+             fraud_limit_sum = sum(proposed_credit_limit)), keyby = age_grp],
+  by = "age_grp")
+age_dev_tab[, `:=`(fraud_count_share = round(100 * fraud / sum(fraud), 1),
+                   fraud_limit_share = round(100 * fraud_limit_sum / sum(fraud_limit_sum), 1))]
+save_tab(age_dev_tab, "09_p11_age_group_dev")
+cat(sprintf("고연령 사기율 %.1f배 (%.2f%% vs %.2f%%), 사기 1건당 평균 한도 %d vs %d\n",
+            age_dev_tab[2, fraud_rate] / age_dev_tab[1, fraud_rate],
+            age_dev_tab[2, fraud_rate], age_dev_tab[1, fraud_rate],
+            age_dev_tab[2, mean_limit_per_fraud], age_dev_tab[1, mean_limit_per_fraud]))
+age_dev_tab[]
+```
+
+연령 × 한도 단계 사기율 (개발 구간) — 고연령·고한도가 겹치는지
+
+```{r s9-6}
+age_limit <- dev[, .(n = .N, fraud = sum(fraud_bool), fraud_rate = pct(mean(fraud_bool), 2)),
+                 keyby = .(customer_age, limit_step)]
+save_tab(age_limit, "09_age_x_limit_fraud_rate")
+dcast(age_limit, customer_age ~ limit_step, value.var = "fraud_rate")
+```
+
+```{r s9-7, fig.width = 8, fig.height = 6}
+p <- ggplot(age_limit, aes(limit_step, factor(customer_age), fill = ifelse(n >= 200, fraud_rate, NA))) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = ifelse(n >= 200, sprintf("%.1f", fraud_rate), sprintf("(n=%d)", n))), size = 3) +
+  scale_fill_gradient(low = "#f3f4f8", high = COL_LIM, na.value = "#fbfbfb", name = "사기율 (%)") +
+  labs(title = "연령 × 신청 한도 단계별 사기율", subtitle = "개발 구간(0–5월) · 신청 200건 미만 칸은 n만 표시",
+       x = "신청 한도 단계", y = "나이 (10세 단위)") +
+  theme(legend.position = "right", panel.grid = element_blank())
+save_fig(p, "fig09_age_x_limit_fraud_rate", w = 8, h = 6)
+```
+
+> **해석** — 50세 집단(신청의 14%)이 어느 쪽에 들어가는지가 결정적이라, "이상/미만"과 "이하/초과"는 결과가 크게 다르다(제안서는 이상/미만). 개발 구간에서 고연령 사기율은 2.9배(2.21% vs 0.75%), 사기 1건당 평균 한도 926 vs 788. 고연령은 사기 건수의 40.4%지만 사기 한도 합의 44.4%로, 한도로 보면 비중이 커진다. 60대 × 한도 2,000 칸의 사기율은 25.4%.
+
+## 10. 평가 지표 정의와 시연 (p.10)
+
+모형 단계에서 그대로 재사용할 함수. `flag` = 검토 대상으로 고른 신청(TRUE/FALSE).
+
+```{r s10-1}
+eval_flags <- function(y, flag, limit) {
+  data.table(
+    review_rate  = mean(flag),
+    count_recall = sum(flag & y == 1) / sum(y == 1),               # 잡은 사기 건수 / 전체 사기 건수
+    limit_recall = sum(limit[flag & y == 1]) / sum(limit[y == 1]), # 잡은 사기 한도 합 / 전체 사기 한도 합
+    fpr          = sum(flag & y == 0) / sum(y == 0),               # 정상 고객 오탐률
+    precision    = sum(flag & y == 1) / max(sum(flag), 1)
+  )
+}
+# 같은 검토 건수 비교: 점수 상위 rate 비율을 검토 대상으로 고름 (동점은 무작위)
+top_k_flag <- function(score, rate, seed = 1) {
+  set.seed(seed)
+  frank(-score, ties.method = "random") <= ceiling(rate * length(score))
+}
+
+# [p.10] 장표 예시: 사기 3건(한도 200, 200, 1,500) 중 200 두 건을 잡음
+toy <- eval_flags(y = c(1, 1, 1), flag = c(TRUE, TRUE, FALSE), limit = c(200, 200, 1500))
+cat(sprintf("[p.10] 건수 탐지율 %.0f%%, 한도 가중 탐지율 %.0f%%\n", 100 * toy$count_recall, 100 * toy$limit_recall))
+```
+
+시연: 모형 없이 은행 내부 위험점수(`credit_risk_score`)만으로 상위 `REVIEW_RATE`를 검토하면? 학습이 필요 없는 점수라 개발 구간에서 바로 계산할 수 있고, 모형이 넘어야 할 기준선 역할을 한다. (단위 %)
+
+```{r s10-2}
+dev[, flag_crs := top_k_flag(credit_risk_score, REVIEW_RATE)]
+crs_all <- dev[, eval_flags(fraud_bool, flag_crs, proposed_credit_limit)][, age_grp := "전체"]
+crs_age <- dev[, eval_flags(fraud_bool, flag_crs, proposed_credit_limit), by = age_grp]
+crs_tab <- rbind(crs_all, crs_age, use.names = TRUE)
+setcolorder(crs_tab, "age_grp")
+crs_tab[, (2:6) := lapply(.SD, function(x) round(100 * x, 1)), .SDcols = 2:6]
+save_tab(crs_tab, "10_baseline_credit_risk_score")
+crs_tab[]
+```
+
+검토 비율을 바꿔 가며 (단위 %)
+
+```{r s10-3}
+crs_sweep <- rbindlist(lapply(c(0.01, 0.02, 0.05, 0.10, 0.20), function(r) {
+  dev[, eval_flags(fraud_bool, top_k_flag(credit_risk_score, r), proposed_credit_limit)][, target_rate := r]
+}))
+crs_sweep[, (1:5) := lapply(.SD, function(x) round(100 * x, 1)), .SDcols = 1:5]
+save_tab(crs_sweep, "10_baseline_review_rate_sweep")
+crs_sweep[]
+```
+
+> **해석** — 은행 점수 상위 5% 검토 시 건수 탐지율 20.2%, 한도 가중 탐지율 34.0%. `credit_risk_score`가 한도와 상관이 커서(7절) 한도 가중 쪽이 높게 나온다 → "어떤 정보가 금액 기준에서 유리한가"는 한도와의 관계에 좌우될 수 있다.
+> 같은 기준인데 50세 이상은 9.4%가 검토 대상이 되고(50세 미만 4.0%), 정상 고객 오탐률도 9.0% vs 3.9%. 모형 없이도 연령 관점이 필요한 이유를 보여 주는 수치.
+
+## 11. 클래스 불균형 규모
+
+```{r s11-1}
+imb <- d[, .(n = .N, fraud = sum(fraud_bool),
+             normal_per_fraud = round(sum(fraud_bool == 0) / sum(fraud_bool), 1)), keyby = split]
+save_tab(imb, "11_class_imbalance")
+cat(sprintf("전부 정상으로 찍어도 정확도 %.1f%% → accuracy는 무의미\n", 100 * (1 - mean(d$fraud_bool))))
+cat(sprintf("검토 비율 %.0f%%면 개발 구간 기준 약 %s건을 보는 셈 (사기는 %s건)\n",
+            100 * REVIEW_RATE, format(round(REVIEW_RATE * nrow(dev)), big.mark = ","),
+            format(sum(dev$fraud_bool), big.mark = ",")))
+imb
+```
+
+## 12. 연락처·이메일·기기 관련 변수의 실제 형태 (면담 질문 대비)
+
+데이터에는 전화번호·이메일 주소 같은 **원자료가 없다**. 있는 것은 은행이 계산해 둔 파생값뿐이다 — 유효 여부(0/1), 이름–이메일 유사도(0~1), 같은 생년월일·기기로 쓰인 이메일 **개수**. 게다가 BAF는 실제 데이터를 학습한 생성모형(CTGAN)으로 만든 합성 데이터에 잡음을 더한 것이라 실존 개인과 대응하지 않는다.
+
+```{r s12-1}
+contact_vars <- c("name_email_similarity", "email_is_free", "phone_home_valid", "phone_mobile_valid",
+                  "date_of_birth_distinct_emails_4w", "device_distinct_emails_8w")
+head(d[, ..contact_vars], 5)
+```
+
+형태 요약 + 단변량 AUC
+
+```{r s12-2}
+contact_overview <- merge(var_overview[variable %in% contact_vars, .(variable, type, n_unique, min, max)],
+                          auc_tab[, .(variable, group, auc, direction)], by = "variable")
+save_tab(contact_overview, "12_contact_vars_overview")
+contact_overview
+```
+
+이진 변수별 사기율 (개발 구간)
+
+```{r s12-3}
+cat_rate[variable %in% contact_vars]
+```
+
+유사도·개수형 변수의 구간별 사기율 (개발 구간)
+
+```{r s12-4}
+dec_tab[variable %in% contact_vars, .(variable, bin, n, fraud_rate = round(fraud_rate, 2))]
+```
+
+## 13. 분포 이동: 개발 구간 vs 평가 구간 (p.7)
+
+```{r s13-1}
+drift <- d[, .(
+  fraud_rate          = 100 * mean(fraud_bool),
+  age50_share         = 100 * mean(customer_age >= AGE_CUT),
+  fraud_rate_age_lt50 = 100 * mean(fraud_bool[customer_age <  AGE_CUT]),
+  fraud_rate_age_ge50 = 100 * mean(fraud_bool[customer_age >= AGE_CUT]),
+  limit_mean          = mean(proposed_credit_limit),
+  limit1500p_share    = 100 * mean(proposed_credit_limit >= 1250),
+  credit_risk_mean    = mean(credit_risk_score),
+  prev_addr_missing   = 100 * mean(prev_address_months_count == -1),
+  balcon_missing      = 100 * mean(intended_balcon_amount < 0),
+  email_free_share    = 100 * mean(email_is_free),
+  internet_share      = 100 * mean(source == "INTERNET")
+), keyby = month]
+num_cols <- setdiff(names(drift), "month")
+drift[, (num_cols) := lapply(.SD, round, 3), .SDcols = num_cols]
+save_tab(drift, "13_monthly_drift")
+drift[]
+```
+
+단변량 AUC가 평가 구간에서도 유지되는지 (변수의 신호가 시간에 따라 약해지는지)
+
+```{r s13-2}
+auc_shift <- rbindlist(lapply(setdiff(feat_vars, cat_vars), function(v) {
+  data.table(variable = v,
+             auc_dev  = round(auc_rank(dev[[v]],  dev$fraud_bool), 3),
+             auc_test = round(auc_rank(test[[v]], test$fraud_bool), 3))
+}))
+auc_shift[, diff := auc_test - auc_dev]
+setorder(auc_shift, diff)
+save_tab(auc_shift, "13_univariate_auc_dev_vs_test")
+auc_shift[]
+```
+
+```{r s13-3, fig.width = 11, fig.height = 6}
+drift_long <- melt(drift, id.vars = "month",
+                   measure.vars = c("fraud_rate", "age50_share", "limit1500p_share",
+                                    "credit_risk_mean", "prev_addr_missing", "balcon_missing"))
+drift_lab <- c(fraud_rate = "사기율 (%)", age50_share = "50세 이상 비중 (%)",
+               limit1500p_share = "한도 1,500 이상 비중 (%)", credit_risk_mean = "위험점수 평균",
+               prev_addr_missing = "이전 주소 결측 (%)", balcon_missing = "최초 이체액 결측 (%)")
+p <- ggplot(drift_long, aes(month, value)) +
+  annotate("rect", xmin = 5.5, xmax = 7.5, ymin = -Inf, ymax = Inf, fill = "#ececec") +
+  geom_line(colour = COL_N, linewidth = 0.9) + geom_point(colour = COL_N, size = 1.8) +
+  facet_wrap(~ variable, scales = "free_y", ncol = 3, labeller = as_labeller(drift_lab)) +
+  scale_x_continuous(breaks = 0:7) +
+  labs(title = "월별 분포 이동", subtitle = "회색 = 평가 구간(6–7월)", x = "month", y = NULL)
+save_fig(p, "fig13_monthly_drift", w = 11, h = 6)
+```
+
+> **해석** — 사기율은 오르고, 한도 1,500 이상 비중은 0월 24.5% → 6–7월 약 10%로 줄며, 50세 이상 비중은 7월에 13.1%로 떨어진다.
+> ① 5월에 정한 기준을 6–7월에 쓰면 실제 검토 비율·오탐률이 달라질 수 있으므로 실제 오탐률을 함께 보고한다(p.8).
+> ② 한도 가중 탐지율은 평가 구간의 한도 구성에 좌우되므로 한도 단계별 탐지율도 같이 제시하는 것이 안전하다.
+> ③ 평가 구간 50세 이상 사기는 989건뿐이라 연령 집단별 비교에는 부트스트랩 구간을 붙이는 것이 좋다.
+
+## 14. 제안서 수치 대조표
+
+```{r s14-1}
+mrange <- range(month_tab$fraud_rate)
+check <- rbind(
+  data.table(page = "p.5",  item = "전체 사기율 (%)",                  proposal = "약 1%대",                     recomputed = sprintf("%.3f", 100 * mean(d$fraud_bool))),
+  data.table(page = "p.5",  item = "월별 사기율 범위 (%)",             proposal = "0.85~1.5",                    recomputed = sprintf("%.3f~%.3f", mrange[1], mrange[2])),
+  data.table(page = "p.5",  item = "50세 미만 : 이상 (%)",             proposal = "약 80 : 20",                  recomputed = paste(age_ratio$share, collapse = " : ")),
+  data.table(page = "p.5",  item = "credit_risk_score 범위",           proposal = "-191~389 (datasheet 문서 범위)", recomputed = paste(range(d$credit_risk_score), collapse = "~")),
+  data.table(page = "p.5",  item = "proposed_credit_limit 범위",       proposal = "200~2000",                    recomputed = paste0(paste(range(d$proposed_credit_limit), collapse = "~"), " (원래 값, 잡음 포함)")),
+  data.table(page = "p.9",  item = "개발 구간 사기 건수",              proposal = "8,151",                       recomputed = format(sum(dev$fraud_bool), big.mark = ",")),
+  data.table(page = "p.9",  item = "사기 건수 비중 200/500/1000/1500/2000", proposal = "40.6/12.4/8.2/31.5/7.3", recomputed = paste(p9_tab$count_share, collapse = "/")),
+  data.table(page = "p.9",  item = "사기 한도 합 비중 200/…/2000",     proposal = "9.6/7.3/9.7/56/17.3",         recomputed = paste(p9_tab$limit_share, collapse = "/")),
+  data.table(page = "p.10", item = "예시 건수 / 한도 가중 탐지율 (%)",  proposal = "67 / 21",                     recomputed = sprintf("%.0f / %.0f", 100 * toy$count_recall, 100 * toy$limit_recall)),
+  data.table(page = "p.11", item = "한도 단계별 50세 이상 비중 (전체)", proposal = "15.7/18/21/27.4/32.7",        recomputed = paste(p11_tab$age50_share_all, collapse = "/")),
+  data.table(page = "p.11", item = "0–5월 사기율 50세 이상 vs 미만 (%)", proposal = "2.21 vs 0.75",               recomputed = sprintf("%.2f vs %.2f", age_dev_tab[2, fraud_rate], age_dev_tab[1, fraud_rate])),
+  data.table(page = "p.11", item = "사기 1건당 평균 한도 50세 이상 vs 미만", proposal = "926 vs 788",             recomputed = sprintf("%d vs %d", age_dev_tab[2, mean_limit_per_fraud], age_dev_tab[1, mean_limit_per_fraud]))
+)
+save_tab(check, "14_proposal_number_check")
+check
+```
+
+> **정리** — 제안서 수치는 모두 재현된다. `credit_risk_score` 범위만 실제 데이터 최솟값이 −170이고, 제안서의 −191은 datasheet 문서상 범위다. `proposed_credit_limit`의 원래 값은 190~2,100(잡음 포함)이고 단계로는 200~2,000.

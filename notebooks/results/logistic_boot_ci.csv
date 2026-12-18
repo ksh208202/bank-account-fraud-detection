@@ -1,0 +1,13 @@
+"group","metric","gain_pp","ci_low","ci_high","excludes_0"
+"all","tpr",7.96,6.45,9.73,TRUE
+"all","tpr_limit",4.96,2.79,7.29,TRUE
+"all","fpr",-1.37,-1.48,-1.28,TRUE
+"lt50","tpr",7.99,6.13,10.13,TRUE
+"lt50","tpr_limit",5.75,2.77,8.72,TRUE
+"lt50","fpr",-0.92,-1.01,-0.83,TRUE
+"ge50","tpr",7.89,5.15,10.84,TRUE
+"ge50","tpr_limit",3.71,0.63,7.15,TRUE
+"ge50","fpr",-3.69,-4.05,-3.35,TRUE
+"ge_minus_lt","tpr",-0.11,-3.81,3.44,FALSE
+"ge_minus_lt","tpr_limit",-2.04,-6.5,2.09,FALSE
+"ge_minus_lt","fpr",-2.77,-3.12,-2.41,TRUE

@@ -1,0 +1,28 @@
+# ── 데이터: BAF 원본은 Kaggle에서 직접 받는다 (README 참고) ──
+Base.csv
+Variant*.csv
+*.zip
+
+# 전처리 결과·모형별 예측값·학습된 모형 (.rds, 수십 MB)
+*.rds
+notebooks/data/*
+# 예외: 04_compare_3models가 저장한 작은 집계표만 올린다
+!notebooks/data/compare_*.csv
+
+# ── 렌더링 결과 (knit/nbconvert HTML에는 데이터 출력이 섞일 수 있다) ──
+*.html
+notebooks/eda_output/
+
+# ── R / Jupyter / 에디터 ──
+.Rhistory
+.RData
+.Rproj.user/
+.ipynb_checkpoints/
+.vscode/
+.env
+.Renviron
+
+# ── OS ──
+desktop.ini
+Thumbs.db
+.DS_Store
